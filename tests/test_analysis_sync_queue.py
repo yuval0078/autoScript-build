@@ -6,6 +6,8 @@ from unittest.mock import patch
 
 from autoscript_api import APIError
 from analysis_sync_queue import (
+    AnalysisSyncError,
+    analysis_sync_error_message,
     drain_analysis_queue,
     enqueue_analysis_finalize,
     enqueue_analysis_state,
@@ -91,6 +93,104 @@ class AnalysisSyncQueueTests(unittest.TestCase):
             self.assertEqual(len(list(conflicts.glob("*.queue.json"))), 1)
             payloads = [path for path in conflicts.iterdir() if ".payload." in path.name]
             self.assertEqual(payloads[0].read_bytes(), b"important edits")
+            preserved_metadata = json.loads(
+                next(conflicts.glob("*.queue.json")).read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                (conflicts / preserved_metadata["payload"]).read_bytes(),
+                b"important edits",
+            )
+            self.assertEqual(errors[0].category, "conflict")
+            self.assertEqual(errors[0].status_code, 412)
+
+    def test_expired_draft_is_preserved_without_blocking_next_finalize(self):
+        calls = []
+
+        class API:
+            def put_run_analysis_state(self, run_id, path, **kwargs):
+                calls.append(("state", run_id))
+                raise APIError(
+                    "The idempotent draft response has expired under the retention policy.",
+                    status_code=410,
+                )
+
+            def finalize_run_analysis(self, run_id, path, **kwargs):
+                calls.append(("finalize", run_id))
+                return {"etag": '"r2"', "revision": 2}
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir) / "queue"
+            root.mkdir()
+            state = Path(temp_dir) / "state.json"
+            state.write_text("expired draft", encoding="utf-8")
+            bundle = Path(temp_dir) / "final.zip"
+            bundle.write_bytes(b"latest finalization")
+            with patch("analysis_sync_queue.queue_root", return_value=root):
+                enqueue_analysis_state("old-run", state)
+                enqueue_analysis_finalize("current-run", bundle)
+                count, errors, outcomes = drain_analysis_queue(API())
+            self.assertEqual(count, 1)
+            self.assertEqual(calls, [("state", "old-run"), ("finalize", "current-run")])
+            self.assertEqual(outcomes["current-run"]["revision"], 2)
+            self.assertEqual(len(errors), 1)
+            self.assertEqual(errors[0].category, "rejected")
+            self.assertEqual(errors[0].status_code, 410)
+            self.assertEqual(list(root.glob("*.queue.json")), [])
+            quarantine = root / "quarantine"
+            metadata = json.loads(
+                next(quarantine.glob("*.queue.json")).read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                (quarantine / metadata["payload"]).read_text(encoding="utf-8"),
+                "expired draft",
+            )
+
+    def test_authentication_and_permission_errors_keep_pending_payloads(self):
+        for status_code, category in ((401, "authentication"), (403, "permission")):
+            with self.subTest(status_code=status_code):
+                class API:
+                    def put_run_analysis_state(self, *args, **kwargs):
+                        raise APIError("Access denied", status_code=status_code)
+
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    root = Path(temp_dir) / "queue"
+                    root.mkdir()
+                    state = Path(temp_dir) / "state.json"
+                    state.write_text("pending edits", encoding="utf-8")
+                    with patch("analysis_sync_queue.queue_root", return_value=root):
+                        enqueue_analysis_state("run-1", state)
+                        count, errors, _ = drain_analysis_queue(API())
+                    self.assertEqual(count, 0)
+                    self.assertEqual(errors[0].category, category)
+                    self.assertEqual(errors[0].status_code, status_code)
+                    self.assertEqual(len(list(root.glob("*.queue.json"))), 1)
+
+    def test_save_feedback_explains_permanent_rejections_without_promising_retry(self):
+        for category, location in (("rejected", "quarantine"), ("conflict", "conflicts")):
+            with self.subTest(category=category):
+                title, message = analysis_sync_error_message([
+                    AnalysisSyncError("Server detail", category=category)
+                ])
+                self.assertEqual(title, "Analysis Upload Failed")
+                self.assertIn(location, message)
+                self.assertIn("will not retry automatically", message)
+                self.assertIn("Server detail", message)
+                self.assertNotIn("when the API is available", message)
+
+    def test_save_feedback_distinguishes_access_errors_and_temporary_failures(self):
+        title, message = analysis_sync_error_message([
+            AnalysisSyncError("Session expired", category="authentication")
+        ])
+        self.assertEqual(title, "Analysis Upload Failed")
+        self.assertIn("Sign in again", message)
+        title, message = analysis_sync_error_message([
+            AnalysisSyncError("Forbidden", category="permission")
+        ])
+        self.assertEqual(title, "Analysis Upload Failed")
+        self.assertIn("does not have permission", message)
+        title, message = analysis_sync_error_message([AnalysisSyncError("offline")])
+        self.assertEqual(title, "Analysis Queued")
+        self.assertIn("will retry automatically", message)
 
     def test_lost_response_retry_is_kept_and_advances_following_etag(self):
         calls = []

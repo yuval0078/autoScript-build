@@ -143,3 +143,18 @@ Elapsed time runs from the first press to the last release; air time includes
 all intervening pen lifts (including lifts within a letter); contact time sums
 physical strokes. Leading/trailing hover is excluded. An unfinished final stroke
 ends at its last recorded sample. Words without a press have zero totals.
+
+## Analyzer 0.8 historical cloud identity and local recovery
+
+All cloud source files are bound to immutable Run/result metadata after checksum
+verification, including files that already contain older, nonempty session IDs.
+Historical Blocks with separate original session labels now export a single
+canonical cloud Run identity. Raw bytes and annotations are unchanged.
+
+When opening a Run, Analyzer offers to restore the newest locally preserved
+analysis whose result IDs, Raw hashes and word counts match every loaded source.
+Restoration requires a user choice; saving then uses the normal upload and
+concurrency checks. The original rejected/conflicting files remain untouched.
+Permanent API rejections and conflicts are reported explicitly rather than as
+server unavailability. Expired draft retries no longer block later uploads, and
+quarantined metadata now points to the actual preserved payload filename.

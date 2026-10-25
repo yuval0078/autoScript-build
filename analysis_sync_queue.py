@@ -19,6 +19,56 @@ class QueueBusyError(RuntimeError):
     pass
 
 
+class AnalysisSyncError(str):
+    """Readable queue error with enough context for accurate save feedback."""
+
+    def __new__(cls, message, *, category="temporary", status_code=None):
+        value = super().__new__(cls, message)
+        value.category = category
+        value.status_code = status_code
+        return value
+
+
+def analysis_sync_error_message(errors):
+    """Describe pending operations separately from uploads that cannot retry."""
+    categories = {getattr(error, "category", "temporary") for error in errors}
+    messages = [
+        "The analysis was saved safely on this computer, but one or more uploads "
+        "did not complete."
+    ]
+    if "rejected" in categories:
+        messages.append(
+            "The API rejected an upload. Its files were preserved in the quarantine "
+            "folder and will not retry automatically."
+        )
+    if "conflict" in categories:
+        messages.append(
+            "An upload conflicts with a newer server version. Its files were preserved "
+            "in the conflicts folder and will not retry automatically."
+        )
+    if "authentication" in categories:
+        messages.append(
+            "Sign in again in the main application to retry the pending uploads."
+        )
+    if "permission" in categories:
+        messages.append(
+            "The current account does not have permission to upload this analysis. "
+            "The pending upload remains saved locally."
+        )
+    if categories & {"temporary", "busy"}:
+        messages.append(
+            "Pending uploads affected by a temporary connection, server, or queue "
+            "error will retry automatically."
+        )
+    messages.append("\n".join(str(error) for error in errors))
+    title = (
+        "Analysis Upload Failed"
+        if categories - {"temporary", "busy"}
+        else "Analysis Queued"
+    )
+    return title, "\n\n".join(messages)
+
+
 @contextmanager
 def _queue_lock(root):
     lock_path = root / ".queue.lock"
@@ -176,7 +226,11 @@ def _move_entry(root, path, item, folder, reason):
     if payload_name:
         payload = root / payload_name
         if payload.is_file():
-            payload.replace(target_root / f"{payload.name}.{suffix}")
+            preserved_name = f"{payload.name}.{suffix}"
+            payload.replace(target_root / preserved_name)
+            # Metadata must continue to identify the actual preserved file so
+            # rejected/conflicting uploads can be inspected or recovered.
+            _atomic_json(destination, {**item, "payload": preserved_name})
     (target_root / f"{destination.name}.error.txt").write_text(
         str(reason), encoding="utf-8"
     )
@@ -199,7 +253,10 @@ def drain_analysis_queue(api):
             for entry_index, (_created, _name, path, item) in enumerate(entries):
                 if not isinstance(item, dict):
                     _move_entry(root, path, {}, "quarantine", "Invalid queue metadata.")
-                    errors.append(f"Quarantined invalid Analyzer queue item {path.name}.")
+                    errors.append(AnalysisSyncError(
+                        f"Quarantined invalid Analyzer queue item {path.name}.",
+                        category="rejected",
+                    ))
                     continue
                 try:
                     payload = root / item["payload"]
@@ -246,22 +303,36 @@ def drain_analysis_queue(api):
                                 _atomic_json(later_path, later_item)
                 except (KeyError, TypeError, ValueError) as exc:
                     _move_entry(root, path, item, "quarantine", exc)
-                    errors.append(f"Quarantined invalid Analyzer queue item: {exc}")
+                    errors.append(AnalysisSyncError(
+                        f"Quarantined invalid Analyzer queue item: {exc}",
+                        category="rejected",
+                    ))
                 except Exception as exc:
                     status_code = getattr(exc, "status_code", None)
                     if status_code == 412:
                         _move_entry(root, path, item, "conflicts", exc)
-                        errors.append(
+                        errors.append(AnalysisSyncError(
                             "Analyzer edits conflicted with a newer cloud revision; "
-                            "the local payload was preserved in the conflicts folder."
-                        )
+                            "the local payload was preserved in the conflicts folder.",
+                            category="conflict",
+                            status_code=status_code,
+                        ))
                         continue
-                    if status_code in {400, 404, 409, 413, 415, 422}:
+                    if status_code in {400, 404, 409, 410, 413, 415, 422}:
                         _move_entry(root, path, item, "quarantine", exc)
-                        errors.append(f"Analyzer upload was rejected and quarantined: {exc}")
+                        errors.append(AnalysisSyncError(
+                            f"Analyzer upload was rejected and quarantined: {exc}",
+                            category="rejected",
+                            status_code=status_code,
+                        ))
                         continue
-                    errors.append(str(exc))
+                    category = {
+                        401: "authentication", 403: "permission",
+                    }.get(status_code, "temporary")
+                    errors.append(AnalysisSyncError(
+                        str(exc), category=category, status_code=status_code,
+                    ))
                     break
     except QueueBusyError as exc:
-        errors.append(str(exc))
+        errors.append(AnalysisSyncError(str(exc), category="busy"))
     return completed, errors, outcomes

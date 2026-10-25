@@ -533,12 +533,14 @@ class ParticipantData:
 
 
 def bind_cloud_result_identity(participant, run, source):
-    """Use verified server metadata for legacy raw files without cloud identity."""
+    """Use verified server metadata for every cloud source, including legacy IDs."""
     digest = _file_sha256(participant.file_path)
-    if not source.get('sha256') or digest != source['sha256']:
+    if not source.get('sha256') or digest != str(source['sha256']).lower():
         raise ValueError("Raw result checksum does not match the cloud result.")
     if not run.get('session_id'):
         raise ValueError("Cloud Run has no session ID.")
+    if source.get('run_id') and str(source['run_id']) != str(run['id']):
+        raise ValueError("Raw result belongs to a different cloud Run.")
     participant.server_run_id = str(run['id'])
     participant.source_result_id = source['id']
     participant.source_sha256 = digest
@@ -553,6 +555,8 @@ def bind_cloud_result_identity(participant, run, source):
     for key in ('block_id', 'block_index', 'block_name'):
         if source.get(key) is not None:
             setattr(participant, key, source[key])
+    if source.get('result_timestamp') is not None:
+        participant.timestamp = source['result_timestamp']
 
 
 def _participant_offsets(participants: List[ParticipantData]) -> List[int]:
@@ -1469,6 +1473,47 @@ class PenDataPlayer(QMainWindow):
         if restored:
             print(f"Restored Analyzer edit state for {restored} word(s).")
 
+    def _offer_local_analysis_recovery(self):
+        """Offer preserved edits only after matching every immutable raw source."""
+        from analysis_recovery import find_latest_recoverable_analysis
+        from datetime import datetime
+
+        if not self.analysis_context:
+            return 0
+        offered = getattr(self, '_offered_recovery_paths', set())
+        self._offered_recovery_paths = offered
+        restored = 0
+        for run in self.analysis_context.get('runs', []):
+            indices = self._participant_indices_for_run(run)
+            selected = [self.participants[index] for index in indices]
+            candidate = find_latest_recoverable_analysis(run, selected)
+            if candidate is None or str(candidate.metadata_path) in offered:
+                continue
+            offered.add(str(candidate.metadata_path))
+            current = build_analysis_state(
+                self.participants, indices, self.written_words,
+                self.word_correctness, self.train_mode, run_id=run['id'],
+            )
+            if current['sources'] == candidate.state['sources']:
+                continue
+            saved_at = datetime.fromtimestamp(candidate.created_at).strftime('%Y-%m-%d %H:%M')
+            answer = QMessageBox.question(
+                self, "Recover Saved Analysis",
+                f"A local analysis saved on {saved_at} was not uploaded.\n\n"
+                "Restore its saved edits for this participant? This replaces the "
+                "currently open edits. Save the analysis afterwards to upload it. "
+                "The original local copy will be kept.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes,
+            )
+            if answer == QMessageBox.Yes:
+                restored += apply_analysis_state(
+                    self.participants, candidate.state, self.written_words,
+                    self.word_correctness, self.train_mode,
+                )
+                self.analysis_context_saved = False
+                self._last_cloud_state_sha = {}
+        return restored
+
     def _participant_indices_for_run(self, run):
         """Resolve cloud sources by immutable Run ID, with legacy-only fallback."""
         run_id = str(run.get('id'))
@@ -1837,12 +1882,10 @@ class PenDataPlayer(QMainWindow):
                 errors = self._save_cloud_analysis_state() or []
             self.analysis_context_saved = True
             if errors:
-                QMessageBox.information(
-                    self,
-                    "Analysis Queued",
-                    "The analysis was saved safely on this computer and will "
-                    "synchronize when the API is available.\n\n" + "\n".join(errors),
-                )
+                from analysis_sync_queue import analysis_sync_error_message
+
+                title, message = analysis_sync_error_message(errors)
+                QMessageBox.information(self, title, message)
         except Exception as exc:
             QMessageBox.critical(
                 self,
@@ -2551,6 +2594,7 @@ class PenDataPlayer(QMainWindow):
         """Load explicit paths, including result files supplied by the cloud UI."""
         existing_paths = {p.file_path for p in self.participants}
         newly_added = 0
+        cloud_runs = {}
         
         for file_path in file_paths:
             if file_path in existing_paths:
@@ -2562,19 +2606,50 @@ class PenDataPlayer(QMainWindow):
                 source = self._context_sources_by_path.get(
                     os.path.normcase(os.path.abspath(file_path)), {}
                 )
-                if source.get('sha256'):
-                    source_sha256 = source['sha256']
+                if source.get('run_id'):
+                    # A nonempty legacy session/experiment ID is not necessarily
+                    # the immutable cloud identity. Bind every cloud result.
+                    digest = _file_sha256(file_path)
+                    if not source.get('sha256') or digest != str(source['sha256']).lower():
+                        raise ValueError("Raw result checksum does not match the cloud result.")
+                    run_id = str(source['run_id'])
+                    if run_id not in cloud_runs:
+                        from autoscript_api import APIError, AutoScriptAPI
+                        context = self.analysis_context or {}
+                        context_run = next(
+                            (item for item in context.get('runs', [])
+                             if str(item.get('id')) == run_id),
+                            {},
+                        )
+                        api = AutoScriptAPI(base_url=context.get('api_url'), timeout=30)
+                        try:
+                            run = api.get_experiment_run(run_id)
+                        except APIError as exc:
+                            if exc.status_code is not None and exc.status_code < 500:
+                                raise
+                            # Downloaded context remains authoritative while
+                            # offline; keep local edits available for later sync.
+                            run = {
+                                'experiment_id': context.get('experiment_id'),
+                                'source_experiment_name': context.get('experiment_name'),
+                                **context_run,
+                            }
+                            if not run.get('id') or not run.get('session_id'):
+                                raise
+                            print(f"Using downloaded Run metadata while API is unavailable: {exc}")
+                        cloud_runs[run_id] = run
+                    run = cloud_runs[run_id]
+                    results = run.get('results', [])
+                    server_source = next(
+                        (item for item in results if str(item.get('id')) == str(source.get('id'))),
+                        None,
+                    )
+                    if results and server_source is None:
+                        raise ValueError("Raw result is no longer present in the cloud Run.")
+                    bind_cloud_result_identity(participant, run, {**source, **(server_source or {})})
                 else:
-                    from analysis_local_state import file_sha256
-                    source_sha256 = file_sha256(file_path)
-                participant.server_run_id = source.get('run_id') or participant.server_run_id
-                participant.source_result_id = source.get('id')
-                participant.source_sha256 = source_sha256
-                if source.get('run_id') and not participant.session_id:
-                    from autoscript_api import AutoScriptAPI
-                    api = AutoScriptAPI(base_url=(self.analysis_context or {}).get('api_url'), timeout=30)
-                    run = api.get_experiment_run(source['run_id'])
-                    bind_cloud_result_identity(participant, run, source)
+                    participant.source_result_id = source.get('id')
+                    participant.source_sha256 = _file_sha256(file_path)
                 self.participants.append(participant)
                 newly_added += 1
                 print(f"Loaded: {file_path} (Participant {participant.participant_number})")
@@ -2591,6 +2666,7 @@ class PenDataPlayer(QMainWindow):
             # A matching cloud revision is authoritative when it exists. When
             # the API has no state yet, the locally restored draft remains.
             self._restore_pending_analysis_states()
+            self._offer_local_analysis_recovery()
             self._populate_tree()
             self._update_loaded_label()
             self.export_btn.setEnabled(True)
