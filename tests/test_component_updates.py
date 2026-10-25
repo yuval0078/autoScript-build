@@ -176,7 +176,7 @@ class ComponentVersionTests(unittest.TestCase):
         self.assertEqual(
             versions,
             {
-                "interface": "0.4",
+                "interface": "0.5",
                 "builder": "0.2",
                 "runner": "0.2",
                 "analyzer": "0.8",

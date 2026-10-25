@@ -158,3 +158,6 @@ concurrency checks. The original rejected/conflicting files remain untouched.
 Permanent API rejections and conflicts are reported explicitly rather than as
 server unavailability. Expired draft retries no longer block later uploads, and
 quarantined metadata now points to the actual preserved payload filename.
+
+Interface 0.5 ships the same queue fixes for background synchronization. Update
+both Interface and Analyzer so expired drafts cannot block either upload path.
