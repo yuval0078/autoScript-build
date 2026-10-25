@@ -90,6 +90,14 @@ class CloudSourceIdentityTests(unittest.TestCase):
             analysis_save_timer=Mock(isActive=Mock(return_value=True)),
         )
 
+    def test_authoritative_null_block_id_clears_legacy_numeric_id(self):
+        participant = ParticipantData.from_file(self.paths[0])
+        source = {**self.sources[0], 'block_id': None}
+        bind_cloud_result_identity(participant, self.run, source)
+        self.assertIsNone(participant.block_id)
+        state = build_analysis_state([participant], [0], {}, {}, {}, run_id=self.run['id'])
+        self.assertIsNone(state['sources'][0]['block_id'])
+
     def test_all_four_legacy_sessions_bind_to_one_authoritative_cloud_run(self):
         player = self.player()
         api = Mock()

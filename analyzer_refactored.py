@@ -553,7 +553,7 @@ def bind_cloud_result_identity(participant, run, source):
         if run.get(key) is not None:
             setattr(participant, attribute, run[key])
     for key in ('block_id', 'block_index', 'block_name'):
-        if source.get(key) is not None:
+        if key in source and (key == 'block_id' or source[key] is not None):
             setattr(participant, key, source[key])
     if source.get('result_timestamp') is not None:
         participant.timestamp = source['result_timestamp']
