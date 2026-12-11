@@ -583,19 +583,19 @@ class ComponentArtifactContractTests(unittest.TestCase):
         self.assertIn("Compress-Archive", source)
         self.assertIn('"component-artifacts.json"', source)
 
-    def test_release_workflow_is_matrixed_and_draft_only(self):
+    def test_catalog_renewal_workflow_preserves_existing_signed_archives(self):
         workflow = (
             ROOT / ".github" / "workflows" / "component-release.yml"
         ).read_text(encoding="utf-8")
-        for component in ("interface", "builder", "runner", "analyzer"):
-            self.assertIn(f"- {component}", workflow)
         self.assertIn("workflow_dispatch:", workflow)
-        self.assertIn("create_draft_release", workflow)
         self.assertIn("AUTOSCRIPT_UPDATE_SIGNING_KEY", workflow)
-        self.assertIn("create_signed_update_catalog.py", workflow)
+        self.assertIn("renew_update_catalog.py", workflow)
+        self.assertIn("--expected-source-sha256", workflow)
+        self.assertIn("--release-metadata source-release.json", workflow)
+        self.assertIn("gh release download components-r31", workflow)
         self.assertIn("--draft", workflow)
-        self.assertIn("gh release list", workflow)
-        self.assertNotIn("gh release view $tag", workflow)
+        self.assertNotIn("PyInstaller", workflow)
+        self.assertNotIn("--clobber", workflow)
         self.assertNotIn("git push", workflow)
         self.assertNotIn("--latest", workflow)
 
