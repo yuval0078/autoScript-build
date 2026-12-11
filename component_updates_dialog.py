@@ -19,6 +19,7 @@ from PyQt5.QtWidgets import (
 )
 
 from component_runtime import create_update_manager
+from installation_errors import describe_installation_error
 from component_update_manager import UpdateError
 from component_versions import COMPONENT_NAMES, COMPONENT_VERSIONS, compare_component_versions
 
@@ -91,13 +92,13 @@ class ComponentUpdateCoordinator(QObject):
                 with self._state_lock:
                     self._active_component = None
                     self._active_catalog = None
-                self.install_failed.emit(component, str(exc))
+                self.install_failed.emit(component, describe_installation_error(exc))
                 return
             except Exception as exc:
                 with self._state_lock:
                     self._active_component = None
                     self._active_catalog = None
-                self.install_failed.emit(component, str(exc))
+                self.install_failed.emit(component, describe_installation_error(exc))
                 return
             with self._state_lock:
                 self._progress = 100

@@ -20,6 +20,12 @@ That package contains the stable `AutoScriptLauncher.exe` and the initial
 does not contain Builder, Runner, or Analyzer. Later Interface updates replace
 the managed Interface component while the bootstrap remains stable.
 
+For new users, prefer a **complete setup** ZIP rather than the small bootstrap.
+The complete setup carries all four signed component archives and installs them
+into the normal per-user managed component store on first launch. It requires
+neither Python nor administrator permissions. See
+[`docs/COMPLETE_SETUP.md`](../docs/COMPLETE_SETUP.md) for assembly and validation.
+
 The opt-in GitHub Actions draft-release step validates all archives, constructs
 `autoscript-update-catalog.json`, and signs its exact bytes with the Ed25519 key
 stored in the `AUTOSCRIPT_UPDATE_SIGNING_KEY` repository secret. The matching

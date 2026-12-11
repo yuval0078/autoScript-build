@@ -115,6 +115,17 @@ class InstallStateError(UpdateError):
     pass
 
 
+class InsufficientDiskSpaceError(UpdateError):
+    def __init__(self, path, required, available):
+        self.path, self.required, self.available = str(path), required, available
+        super().__init__(
+            f"Not enough free disk space on {path}. "
+            f"Required: {required / (1024 ** 2):.1f} MiB; "
+            f"available: {available / (1024 ** 2):.1f} MiB. "
+            "Free space on this drive and run setup again."
+        )
+
+
 class UpdateLockError(UpdateError):
     pass
 
@@ -353,6 +364,8 @@ class ComponentUpdateManager:
             max_compression_ratio, "max_compression_ratio"
         )
         self.lock_timeout = float(lock_timeout)
+        # Optional diagnostic cap can only reduce the actual available space.
+        self.space_limit_bytes = None
         if self.lock_timeout < 0:
             raise ValueError("lock_timeout cannot be negative.")
 
@@ -382,6 +395,62 @@ class ComponentUpdateManager:
             raise TrustConfigurationError(
                 "Signature threshold exceeds the number of trusted keys."
             )
+        from component_state_transaction import recover_state_transactions, StateRecoveryError
+        try:
+            with self._update_lock():
+                recover_state_transactions(self)
+        except StateRecoveryError as exc:
+            raise InstallStateError(str(exc)) from exc
+
+    def ensure_disk_space(self, required_bytes):
+        """Leave room for filesystem metadata and state transaction backups."""
+        reserve = max(64 * 1024 * 1024, required_bytes // 20)
+        required = int(required_bytes) + reserve
+        available = shutil.disk_usage(self.root).free
+        if self.space_limit_bytes is not None:
+            available = min(available, max(0, int(self.space_limit_bytes)))
+        if available < required:
+            raise InsufficientDiskSpaceError(self.root, required, available)
+
+    def installation_problem(self, component):
+        """Return a repair reason, including missing or modified runtime files."""
+        try:
+            installed = self.get_installed_component(component)
+            if installed is None:
+                return "Component is not installed."
+            root = self.root / installed.relative_path
+            root.resolve().relative_to(self.components_dir.resolve())
+            if root.is_symlink():
+                return "Component directory is a symbolic link."
+            inventory = json.loads((root / ".autoscript-files.json").read_text(encoding="utf-8"))
+            if inventory.get("schema_version") != 1 or not isinstance(inventory.get("files"), dict):
+                return "Component integrity record is invalid."
+            if installed.entrypoint not in inventory["files"] or "component.json" not in inventory["files"]:
+                return "Component integrity record is incomplete."
+            for relative, expected in inventory["files"].items():
+                safe = self._safe_relative_path(relative, "Installed file")
+                path = root.joinpath(*PurePosixPath(safe).parts)
+                path.resolve().relative_to(root.resolve())
+                if path.is_symlink() or not path.is_file():
+                    return f"Installed file is missing: {relative}"
+                if path.stat().st_size != expected["size"]:
+                    return f"Installed file has the wrong size: {relative}"
+                with path.open("rb") as handle:
+                    digest = hashlib.file_digest(handle, "sha256").hexdigest()
+                if digest != expected["sha256"]:
+                    return f"Installed file failed its checksum: {relative}"
+            return None
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, UpdateError) as exc:
+            return f"Installed component needs repair: {exc}"
+
+    def _write_file_inventory(self, root):
+        files = {}
+        for path in sorted(root.rglob("*")):
+            if path.is_file() and path.name != ".autoscript-files.json":
+                with path.open("rb") as handle:
+                    digest = hashlib.file_digest(handle, "sha256").hexdigest()
+                files[path.relative_to(root).as_posix()] = {"size": path.stat().st_size, "sha256": digest}
+        self._atomic_write_json(root / ".autoscript-files.json", {"schema_version": 1, "files": files})
 
     @staticmethod
     def _positive_limit(value, name):
@@ -1294,7 +1363,16 @@ class ComponentUpdateManager:
         with self._update_lock():
             registry = self._load_registry()
             self._ensure_catalog_is_accepted(catalog, registry)
-            old_pointer = self._read_pointer(component)
+            try:
+                old_pointer = self._read_pointer(component)
+            except InstallStateError:
+                # A valid registry can recover a damaged redundant pointer.
+                entry = registry["components"].get(component)
+                old_pointer = None if entry is None else {
+                    "schema_version": 1, "component": component,
+                    "current": self._validate_current_entry(component, dict(entry)),
+                    "previous": None,
+                }
             if old_pointer is not None:
                 old_entry = old_pointer["current"]
                 comparison = compare_component_versions(
@@ -1310,14 +1388,19 @@ class ComponentUpdateManager:
                         raise RollbackProtectionError(
                             "A component version cannot be replaced with different bytes."
                         )
-                    report(100)
-                    return self._entry_to_installed(component, old_entry)
+                    if self.installation_problem(component) is None:
+                        report(100)
+                        return self._entry_to_installed(component, old_entry)
 
+            self.ensure_disk_space(definition.size)
             transaction = self.staging_dir / f"{component}-{uuid.uuid4().hex}"
             transaction.mkdir(parents=False, exist_ok=False)
             archive_path = transaction / "component.zip"
             extracted = transaction / "extracted"
             target = self.components_dir / component / definition.version
+            phase = "copying the component archive"
+            payload_moved = False
+            preserve_transaction = False
             try:
                 report(5)
                 self._download_archive(
@@ -1328,6 +1411,11 @@ class ComponentUpdateManager:
                     ),
                 )
                 report(72)
+                phase = "checking space for extraction"
+                with zipfile.ZipFile(archive_path) as archive:
+                    entries = self._validated_archive_entries(archive)
+                    self.ensure_disk_space(sum(info.file_size for info, _, is_dir in entries if not is_dir))
+                phase = "extracting component files"
                 self._safe_extract_component(
                     archive_path,
                     extracted,
@@ -1336,6 +1424,7 @@ class ComponentUpdateManager:
                     ),
                 )
                 report(93)
+                phase = "verifying component files"
                 self._verify_component_descriptor(extracted, component, definition)
                 entrypoint = extracted.joinpath(
                     *PurePosixPath(definition.entrypoint).parts
@@ -1345,6 +1434,10 @@ class ComponentUpdateManager:
                         "Component archive does not contain its signed entrypoint."
                     )
                 target.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    target.resolve().relative_to(self.components_dir.resolve())
+                except ValueError as exc:
+                    raise InstallStateError("Component destination escapes the installation store.") from exc
                 marker = {
                     "schema_version": 1,
                     "component": component,
@@ -1354,32 +1447,46 @@ class ComponentUpdateManager:
                     "entrypoint": definition.entrypoint,
                 }
                 self._atomic_write_json(extracted / ".autoscript-component.json", marker)
+                self._write_file_inventory(extracted)
                 if target.exists():
+                    if target.is_symlink() or target.resolve().parent != target.parent.resolve():
+                        raise InstallStateError("Component directory is not a safe repair target.")
                     marker_path = target / ".autoscript-component.json"
                     try:
                         existing_marker = json.loads(
                             marker_path.read_text(encoding="utf-8")
                         )
-                    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-                        raise InstallStateError(
-                            f"Existing {component} {definition.version} is unverified."
-                        ) from exc
-                    if existing_marker != marker:
-                        raise InstallStateError(
-                            f"Existing {component} {definition.version} conflicts with the catalog."
-                        )
-                    existing_entrypoint = target.joinpath(
-                        *PurePosixPath(definition.entrypoint).parts
+                    except (OSError, UnicodeError, json.JSONDecodeError):
+                        existing_marker = None
+                    registered_target = (
+                        old_pointer is not None
+                        and old_pointer["current"]["path"] == target.relative_to(self.root).as_posix()
+                        and old_pointer["current"]["sha256"] == definition.sha256
                     )
-                    if (
-                        not existing_entrypoint.is_file()
-                        or existing_entrypoint.is_symlink()
-                    ):
+                    if existing_marker != marker and not registered_target:
                         raise InstallStateError(
-                            f"Existing {component} {definition.version} is incomplete."
+                            f"Existing {component} {definition.version} is unverified or conflicts with the catalog."
                         )
+                    previous_payload = transaction / "previous-component"
+                    phase = "replacing the damaged component"
+                    os.replace(target, previous_payload)
+                    try:
+                        os.replace(extracted, target)
+                    except Exception as exc:
+                        try:
+                            os.replace(previous_payload, target)
+                        except OSError as restore_error:
+                            preserve_transaction = True
+                            raise InstallStateError(
+                                f"Replacing {component} failed: {exc}. Restoring its previous files also "
+                                f"failed: {restore_error}. Previous files are preserved at {previous_payload}. "
+                                "Close AutoScript and retry setup."
+                            ) from exc
+                        raise
                 else:
+                    phase = "activating component files"
                     os.replace(extracted, target)
+                payload_moved = True
 
                 report(97)
                 activated_at = self.clock().astimezone(timezone.utc).isoformat().replace(
@@ -1400,27 +1507,35 @@ class ComponentUpdateManager:
                     "current": current,
                     "previous": old_pointer["current"] if old_pointer else None,
                 }
-                pointer_path = self.active_pointer_path(component)
-                self._atomic_write_json(pointer_path, new_pointer)
+                phase = "saving installation records"
+                registry["components"][component] = current
+                from component_state_transaction import commit_component_state, StateRecoveryError
                 try:
-                    registry["components"][component] = current
-                    self._atomic_write_json(self.registry_path, registry)
-                except Exception:
-                    if old_pointer is None:
-                        pointer_path.unlink(missing_ok=True)
-                    else:
-                        self._atomic_write_json(pointer_path, old_pointer)
-                    raise
+                    commit_component_state(self, component, new_pointer, registry)
+                except StateRecoveryError as exc:
+                    raise InstallStateError(str(exc)) from exc
                 installed = self._entry_to_installed(component, current)
                 report(100)
                 return installed
+            except Exception as exc:
+                exc.add_note(f"Component: {component}. Failed while {phase}.")
+                # A verified replacement of the same version remains safe. New
+                # unactivated versions can be removed after a successful rollback.
+                pending = list((self.state_dir / "transactions").glob("*/journal.json"))
+                if payload_moved and not pending and (
+                    old_pointer is None or old_pointer["current"]["path"] != target.relative_to(self.root).as_posix()
+                ):
+                    if target.resolve().parent == (self.components_dir / component).resolve():
+                        shutil.rmtree(target, ignore_errors=True)
+                raise
             finally:
                 resolved_transaction = transaction.resolve()
                 try:
                     resolved_transaction.relative_to(self.staging_dir.resolve())
                 except ValueError:
                     raise InstallStateError("Unsafe staging cleanup target.")
-                shutil.rmtree(resolved_transaction, ignore_errors=True)
+                if not preserve_transaction:
+                    shutil.rmtree(resolved_transaction, ignore_errors=True)
 
     def rollback_component(self, component: str) -> InstalledComponent:
         """Atomically reactivate the previous successfully installed version."""
@@ -1446,14 +1561,12 @@ class ComponentUpdateManager:
                 "current": previous,
                 "previous": old_pointer["current"],
             }
-            pointer_path = self.active_pointer_path(component)
-            self._atomic_write_json(pointer_path, new_pointer)
+            from component_state_transaction import commit_component_state, StateRecoveryError
+            registry["components"][component] = previous
             try:
-                registry["components"][component] = previous
-                self._atomic_write_json(self.registry_path, registry)
-            except Exception:
-                self._atomic_write_json(pointer_path, old_pointer)
-                raise
+                commit_component_state(self, component, new_pointer, registry)
+            except StateRecoveryError as exc:
+                raise InstallStateError(str(exc)) from exc
             return self._entry_to_installed(component, previous)
 
 
