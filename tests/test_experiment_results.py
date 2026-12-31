@@ -669,6 +669,9 @@ class AnalyzerArtifactTests(unittest.TestCase):
                 }],
             }
             player.current_word_index = -1
+            player._workspace_id = "test-workspace"
+            player._last_cloud_state_sha = {}
+            player._pending_drafts = {}
             player.participants = [participant]
             player.written_words = {}
             player.word_correctness = {}

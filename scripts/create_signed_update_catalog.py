@@ -39,7 +39,7 @@ def _rfc3339(value: datetime) -> str:
     )
 
 
-def _load_artifacts(root: Path):
+def _load_artifacts(root: Path, expected):
     components = {}
     source_commits = set()
     for manifest_path in sorted(root.rglob("component-artifacts.json")):
@@ -78,8 +78,8 @@ def _load_artifacts(root: Path):
                 "entrypoint": definition.get("entrypoint"),
                 "protocol": definition.get("protocol"),
             }
-    if set(components) != set(COMPONENT_NAMES):
-        raise ValueError("Artifacts must define interface, builder, runner, and analyzer exactly once")
+    if set(components) != set(expected):
+        raise ValueError("Artifact set differs from the requested component set")
     if len(source_commits) != 1:
         raise ValueError("Every component must be built from the same Git commit")
     return components, source_commits.pop()
@@ -94,6 +94,7 @@ def create_signed_catalog(
     private_seed_b64: str,
     trust_path: Path,
     now: datetime | None = None,
+    previous_catalog: Path | None = None,
 ):
     if not _REPOSITORY_PATTERN.fullmatch(repository):
         raise ValueError("Repository must use the GitHub owner/name form")
@@ -101,7 +102,32 @@ def create_signed_catalog(
         raise ValueError("Release tag contains unsafe characters")
     if isinstance(sequence, bool) or sequence < 1:
         raise ValueError("Catalog sequence must be a positive integer")
-    components, _source_commit = _load_artifacts(artifacts_root)
+    preserved = {}
+    if previous_catalog is not None:
+        from component_update_manager import ComponentUpdateManager
+        from component_versions import load_component_versions
+        from tempfile import TemporaryDirectory
+
+        raw = previous_catalog.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != "7284d0e3e61c78fba2ebd6376ef92e704d07cdaa376aa84b9e5f5ed328f0c056":
+            raise ValueError("Expected the reviewed catalog-r32 release")
+        with TemporaryDirectory() as tmp:
+            manager = ComponentUpdateManager(
+                f"https://github.com/{repository}/releases/latest/download/autoscript-update-catalog.json",
+                root=tmp, trust_config_path=trust_path,
+            )
+            manager._verify_signature(raw, Path(str(previous_catalog) + ".sig").read_bytes())
+        previous = json.loads(raw)
+        if sequence <= previous["sequence"]:
+            raise ValueError("Catalog sequence must increase")
+        versions = load_component_versions()
+        for name in ("builder", "runner"):
+            preserved[name] = previous["components"][name]
+            if versions[name] != preserved[name]["version"]:
+                raise ValueError(f"Cannot reuse a different version of {name}")
+    components, _source_commit = _load_artifacts(artifacts_root, set(COMPONENT_NAMES) - set(preserved))
+    if previous_catalog is not None and _source_commit != os.environ["GITHUB_SHA"]:
+        raise ValueError("Archives must come from this workflow commit")
 
     try:
         seed = base64.b64decode(private_seed_b64, validate=True)
@@ -127,6 +153,9 @@ def create_signed_catalog(
     published_at = now or datetime.now(timezone.utc)
     catalog_components = {}
     for name in COMPONENT_NAMES:
+        if name in preserved:
+            catalog_components[name] = preserved[name]
+            continue
         artifact = components[name]
         catalog_components[name] = {
             "version": artifact["version"],
@@ -176,6 +205,7 @@ def main(arguments=None):
     parser.add_argument("--sequence", required=True, type=int)
     parser.add_argument("--trust", required=True, type=Path)
     parser.add_argument("--output-directory", required=True, type=Path)
+    parser.add_argument("--previous-catalog", type=Path)
     args = parser.parse_args(arguments)
 
     signing_seed = os.environ.get("AUTOSCRIPT_UPDATE_SIGNING_KEY", "").strip()
@@ -190,6 +220,7 @@ def main(arguments=None):
         sequence=args.sequence,
         private_seed_b64=signing_seed,
         trust_path=args.trust,
+        previous_catalog=args.previous_catalog,
     )
     args.output_directory.mkdir(parents=True, exist_ok=True)
     (args.output_directory / "autoscript-update-catalog.json").write_bytes(catalog_raw)

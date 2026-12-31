@@ -639,6 +639,18 @@ def build_analysis_state(
     }
 
 
+def _state_digest(state):
+    encoded = json.dumps(state, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _write_analysis_state(path, state):
+    path = Path(path)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(path)
+
+
 def apply_analysis_state(
     participants: List[ParticipantData],
     state: dict,
@@ -1429,6 +1441,9 @@ class PenDataPlayer(QMainWindow):
         self._pending_analysis_states = []
         self._context_sources_by_path = {}
         self._last_cloud_state_sha = {}
+        self._pending_drafts = {}
+        self._workspace_id = uuid.uuid4().hex
+        self._closing_analysis = False
         
         self._init_ui()
         self.analysis_save_timer = QTimer(self)
@@ -1436,6 +1451,10 @@ class PenDataPlayer(QMainWindow):
         self.analysis_save_timer.timeout.connect(self._autosave_cloud_analysis_state)
 
     def set_analysis_context(self, context):
+        self.analysis_save_timer.stop()
+        self._last_cloud_state_sha.clear()
+        self._pending_drafts.clear()
+        self._workspace_id = uuid.uuid4().hex
         self.analysis_context = context if isinstance(context, dict) else None
         self.analysis_context_saved = False
         self._pending_analysis_states = []
@@ -1456,10 +1475,8 @@ class PenDataPlayer(QMainWindow):
                     self._pending_analysis_states.append(json.load(state_file))
             except (OSError, ValueError) as exc:
                 print(f"Could not load saved analysis state {state_path}: {exc}")
-        if self.analysis_context:
-            self.analysis_save_timer.start()
 
-    def _restore_pending_analysis_states(self):
+    def _restore_pending_analysis_states(self, local_draft=False):
         restored = 0
         for state in self._pending_analysis_states:
             restored += apply_analysis_state(
@@ -1470,6 +1487,15 @@ class PenDataPlayer(QMainWindow):
                 self.train_mode,
             )
         self._pending_analysis_states = []
+        # Opening a second window must not publish a new revision. Capture the
+        # loaded state before any optional recovery is applied.
+        for run in (self.analysis_context or {}).get("runs", []):
+            key = str(run["id"])
+            if key in self._last_cloud_state_sha or key in self._pending_drafts:
+                continue
+            indices = self._participant_indices_for_run(run)
+            if indices and (run.get("analysis_etag") or not local_draft):
+                self._last_cloud_state_sha[key] = _state_digest(self._state_for_run(run, indices))
         if restored:
             print(f"Restored Analyzer edit state for {restored} word(s).")
 
@@ -1511,7 +1537,6 @@ class PenDataPlayer(QMainWindow):
                     self.word_correctness, self.train_mode,
                 )
                 self.analysis_context_saved = False
-                self._last_cloud_state_sha = {}
         return restored
 
     def _participant_indices_for_run(self, run):
@@ -1532,69 +1557,97 @@ class PenDataPlayer(QMainWindow):
             if participant.session_id == run.get('session_id')
         ]
 
-    def _save_cloud_analysis_state(self, api=None):
+    def _state_for_run(self, run, indices):
+        return build_analysis_state(
+            self.participants, indices, self.written_words, self.word_correctness,
+            self.train_mode, run_id=run["id"],
+        )
+
+    def _save_cloud_analysis_state(self, api=None, *, automatic=False):
         if not self.analysis_context or not self.participants:
-            return
-        if self.current_word_index >= 0:
-            self._save_letters_to_word_data()
+            return []
+        from analysis_sync_queue import enqueue_analysis_state
+        output_root = os.path.abspath(self.analysis_context['output_dir'])
+        errors = []
+        submitted = {}
+        for run in self.analysis_context.get('runs', []):
+            key = str(run["id"])
+            participant_indices = self._participant_indices_for_run(run)
+            if not participant_indices:
+                if not automatic:
+                    raise RuntimeError(f"No loaded result files match Run {key}.")
+                continue
+            state = self._state_for_run(run, participant_indices)
+            digest = _state_digest(state)
+            pending = self._pending_drafts.get(key)
+            if not pending and self._last_cloud_state_sha.get(key) == digest:
+                continue
+            if pending and pending["digest"] == digest and pending.get("failure") and automatic:
+                errors.append(pending["failure"])
+                continue
+            if not pending or pending["digest"] != digest:
+                pending = {"digest": digest, "request_id": str(uuid.uuid4())}
+            state_path = Path(output_root) / key / "analysis_state.json"
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            _write_analysis_state(state_path, state)
+            enqueue_analysis_state(
+                key, state_path, base_etag=run.get("analysis_etag"),
+                request_id=pending["request_id"], workspace_id=self._workspace_id,
+            )
+            self._pending_drafts[key] = pending
+            submitted[key] = (pending["request_id"], digest)
+        if not submitted:
+            return errors
         if api is None:
             from autoscript_api import AutoScriptAPI
             api = AutoScriptAPI(base_url=self.analysis_context.get('api_url'), timeout=60)
-        from analysis_sync_queue import enqueue_analysis_state, drain_analysis_queue
-        output_root = os.path.abspath(self.analysis_context['output_dir'])
-        os.makedirs(output_root, exist_ok=True)
+        _, upload_errors, _ = self._sync_workspace(api, submitted)
+        return errors + upload_errors
+
+    def _sync_workspace(self, api, submitted):
+        """An older retry can advance the ETag without confirming today's edit."""
+        from analysis_sync_queue import drain_analysis_queue
+        count, errors, outcomes = drain_analysis_queue(api, workspace_id=self._workspace_id)
         for run in self.analysis_context.get('runs', []):
-            participant_indices = self._participant_indices_for_run(run)
-            if not participant_indices:
+            key = str(run["id"])
+            outcome = outcomes.get(key, {})
+            if outcome.get("etag"):
+                run["analysis_etag"] = outcome["etag"]
+                run["analysis_revision"] = outcome.get("revision")
+            if key not in submitted:
                 continue
-            run_dir = os.path.join(output_root, str(run['id']))
-            os.makedirs(run_dir, exist_ok=True)
-            state_path = os.path.join(run_dir, 'analysis_state.json')
-            state = build_analysis_state(
-                self.participants,
-                participant_indices,
-                self.written_words,
-                self.word_correctness,
-                self.train_mode,
-                run_id=run['id'],
-            )
-            state_digest = hashlib.sha256(
-                json.dumps(
-                    state, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-                ).encode("utf-8")
-            ).hexdigest()
-            if getattr(self, '_last_cloud_state_sha', {}).get(str(run['id'])) == state_digest:
-                continue
-            with open(state_path, 'w', encoding='utf-8') as state_file:
-                json.dump(state, state_file, ensure_ascii=False, indent=2)
-            enqueue_analysis_state(
-                run['id'], state_path, base_etag=run.get('analysis_etag')
-            )
-            if not hasattr(self, '_last_cloud_state_sha'):
-                self._last_cloud_state_sha = {}
-            self._last_cloud_state_sha[str(run['id'])] = state_digest
-        _count, errors, outcomes = drain_analysis_queue(api)
-        for run in self.analysis_context.get('runs', []):
-            outcome = outcomes.get(str(run['id'])) or outcomes.get(run['id'])
-            if outcome and outcome.get('etag'):
-                run['analysis_etag'] = outcome['etag']
-                run['analysis_revision'] = outcome.get('revision')
-        return errors
+            request_id, digest = submitted[key]
+            if outcome.get("_queue_request_id") == request_id and outcome.get("etag"):
+                self._last_cloud_state_sha[key] = digest
+                self._pending_drafts.pop(key, None)
+            elif not errors:
+                raise RuntimeError("Cloud save was not confirmed. The local copy was kept.")
+            elif self._pending_drafts.get(key, {}).get("request_id") == request_id:
+                self._pending_drafts[key]["failure"] = next((
+                    error for error in errors
+                    if error.request_id == request_id and error.category in {"conflict", "rejected"}
+                ), None)
+        return count, errors, outcomes
 
     def _autosave_cloud_analysis_state(self):
+        if self._closing_analysis:
+            return
         try:
             if self.analysis_context:
-                self._save_cloud_analysis_state()
+                errors = self._save_cloud_analysis_state(automatic=True)
+                if errors:
+                    self.statusBar().showMessage(f"Cloud save incomplete. {errors[0]}")
+                    return
             else:
                 self._save_local_analysis_state()
+            self.statusBar().clearMessage()
         except Exception as exc:
+            self.statusBar().showMessage(f"Autosave failed. {exc}")
             print(f"Analyzer edit-state autosave failed: {exc}")
 
     def _save_local_analysis_state(self):
         if self.analysis_context or not self.participants:
             return None
-        if self.current_word_index >= 0:
-            self._save_letters_to_word_data()
         from analysis_local_state import save_local_analysis_state
         state = build_analysis_state(
             self.participants,
@@ -1725,9 +1778,6 @@ class PenDataPlayer(QMainWindow):
     def _finalize_cloud_analysis(self, completed=True, existing_policy="keep"):
         if not self.analysis_context:
             return
-        if self.current_word_index >= 0:
-            self._save_letters_to_word_data()
-
         from autoscript_api import AutoScriptAPI
 
         api = AutoScriptAPI(
@@ -1736,7 +1786,8 @@ class PenDataPlayer(QMainWindow):
         )
         output_root = os.path.abspath(self.analysis_context['output_dir'])
         os.makedirs(output_root, exist_ok=True)
-        from analysis_sync_queue import enqueue_analysis_finalize, drain_analysis_queue
+        from analysis_sync_queue import enqueue_analysis_finalize
+        submitted = {}
         for run in self.analysis_context.get('runs', []):
             session_id = run.get('session_id')
             participant_indices = self._participant_indices_for_run(run)
@@ -1750,16 +1801,8 @@ class PenDataPlayer(QMainWindow):
             json_path = os.path.join(run_dir, 'trainable.json')
             state_path = os.path.join(run_dir, 'analysis_state.json')
             bundle_path = os.path.join(run_dir, 'analysis_finalize.zip')
-            state = build_analysis_state(
-                self.participants,
-                participant_indices,
-                self.written_words,
-                self.word_correctness,
-                self.train_mode,
-                run_id=run['id'],
-            )
-            with open(state_path, 'w', encoding='utf-8') as state_file:
-                json.dump(state, state_file, ensure_ascii=False, indent=2)
+            state = self._state_for_run(run, participant_indices)
+            _write_analysis_state(state_path, state)
             write_analysis_csv(self.participants, participant_indices, csv_path)
             trainable = build_trainable_payload(
                 self.participants,
@@ -1781,13 +1824,17 @@ class PenDataPlayer(QMainWindow):
                 csv_path=csv_path,
                 trainable_path=json_path,
             )
+            request_id = str(uuid.uuid4())
+            submitted[str(run["id"])] = (request_id, _state_digest(state))
             enqueue_analysis_finalize(
                 run['id'],
                 bundle_path,
                 base_etag=run.get('analysis_etag'),
+                request_id=request_id,
                 existing_policy=existing_policy,
+                workspace_id=self._workspace_id,
             )
-        return drain_analysis_queue(api)
+        return self._sync_workspace(api, submitted)
 
     def _has_existing_analysis_copies(self):
         cached = any(
@@ -1844,11 +1891,21 @@ class PenDataPlayer(QMainWindow):
         return None
 
     def closeEvent(self, event):
+        # Qt continues firing timers while a modal save dialog is open.
+        self._closing_analysis = True
+        try:
+            self._close_analysis(event)
+        finally:
+            self._closing_analysis = False
+
+    def _close_analysis(self, event):
         if not self.analysis_context:
             try:
                 self._save_local_analysis_state()
             except Exception as exc:
                 QMessageBox.warning(self, "Local Save Failed", str(exc))
+                event.ignore()
+                return
             event.accept()
             return
         if self.analysis_context_saved:
@@ -1880,12 +1937,19 @@ class PenDataPlayer(QMainWindow):
                 )
             else:
                 errors = self._save_cloud_analysis_state() or []
-            self.analysis_context_saved = True
             if errors:
                 from analysis_sync_queue import analysis_sync_error_message
 
                 title, message = analysis_sync_error_message(errors)
-                QMessageBox.information(self, title, message)
+                answer = QMessageBox.warning(
+                    self, title, message + "\n\nClose with a local copy only? "
+                    "Choose Cancel to keep editing.",
+                    QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel,
+                )
+                if answer != QMessageBox.Yes:
+                    event.ignore()
+                    return
+            self.analysis_context_saved = not errors
         except Exception as exc:
             QMessageBox.critical(
                 self,
@@ -2392,24 +2456,7 @@ class PenDataPlayer(QMainWindow):
                 self.canvas.letters = remaining_letters
                 print(f"Assigned '{hebrew_char}' to strokes {stroke_ids}")
             
-            # Save to word data
-            word_data = self.pen_data[self.current_word_index]
-            word_data["letters"] = [l.to_dict() for l in self.canvas.letters]
-            
-            # Also update legacy assigned_letters for backward compatibility
-            word_data["assigned_letters"] = letters_to_assigned_letters(
-                self.canvas.letters, self.canvas.stroke_starts
-            )
-            
-            self._update_train_mode_for_letters()
-            
-            # Recompute correctness
-            original_word = word_data.get("word", "")
-            is_correct, written = compute_correctness_and_written(
-                word_data["assigned_letters"], original_word
-            )
-            self.word_correctness[self.current_word_index] = is_correct
-            self.written_words[self.current_word_index] = written
+            self._save_letters_to_word_data()
             
             self.canvas.update()
         
@@ -2665,7 +2712,7 @@ class PenDataPlayer(QMainWindow):
             self._try_associate_manual_sources()
             # A matching cloud revision is authoritative when it exists. When
             # the API has no state yet, the locally restored draft remains.
-            self._restore_pending_analysis_states()
+            self._restore_pending_analysis_states(local_draft=bool(restored_local))
             self._offer_local_analysis_recovery()
             self._populate_tree()
             self._update_loaded_label()
@@ -2767,24 +2814,11 @@ class PenDataPlayer(QMainWindow):
         self.prev_word_btn.setEnabled(index > 0)
         self.next_word_btn.setEnabled(index < len(self.pen_data) - 1)
         
-        # Auto-populate written word and correctness
-        assigned_letters = word_data.get("assigned_letters", {})
-        original_word = word_data.get("word", "")
-        is_correct, written = compute_correctness_and_written(assigned_letters, original_word)
-
-        if assigned_letters:
-            debug_written = build_written_word(assigned_letters)
-            print(f"load_word({index}): '{original_word}', assigned={assigned_letters}, written='{debug_written}'")
-            print(f"  → computed: is_correct={is_correct}, written_word='{written}'")
-        else:
-            print(f"load_word({index}): '{original_word}', no assigned letters → is_correct=True")
-
-        self.word_correctness[index] = is_correct
-        self.written_words[index] = written
-        
-        # Update train mode
+        # Navigation displays annotations without changing the editable state.
         mode = self.train_mode.get(index, "trainable")
+        blocked = self.train_mode_combo.blockSignals(True)
         self.train_mode_combo.setCurrentText(TRAIN_MODE_DISPLAY.get(mode, "Trainable"))
+        self.train_mode_combo.blockSignals(blocked)
         
         # Update selection UI
         self._update_selection_ui()

@@ -22,10 +22,11 @@ class QueueBusyError(RuntimeError):
 class AnalysisSyncError(str):
     """Readable queue error with enough context for accurate save feedback."""
 
-    def __new__(cls, message, *, category="temporary", status_code=None):
+    def __new__(cls, message, *, category="temporary", status_code=None, request_id=None):
         value = super().__new__(cls, message)
         value.category = category
         value.status_code = status_code
+        value.request_id = request_id
         return value
 
 
@@ -152,6 +153,7 @@ def _enqueue(
     base_etag,
     request_id=None,
     existing_policy=None,
+    workspace_id=None,
 ):
     if kind == "finalize":
         existing_policy = str(existing_policy or "keep").strip().lower()
@@ -166,6 +168,11 @@ def _enqueue(
         for _created, _name, path, item in _entries(root):
             if not isinstance(item, dict) or item.get("run_id") != str(run_id):
                 continue
+            # Windows editing the same Run have independent base revisions.
+            if item.get("workspace_id") != workspace_id:
+                continue
+            if item.get("request_id") == request_id:
+                return path
             if (
                 (
                     item.get("kind") == "state_put"
@@ -183,6 +190,7 @@ def _enqueue(
             "created_at": time.time(),
             "run_id": str(run_id),
             "request_id": request_id,
+            "workspace_id": workspace_id,
             "base_etag": base_etag,
             "payload": payload_name,
             "attempt_count": 0,
@@ -196,8 +204,12 @@ def _enqueue(
     return item_path
 
 
-def enqueue_analysis_state(run_id, state_path, base_etag=None, request_id=None):
-    return _enqueue("state_put", run_id, state_path, base_etag, request_id)
+def enqueue_analysis_state(
+    run_id, state_path, base_etag=None, request_id=None, *, workspace_id=None,
+):
+    return _enqueue(
+        "state_put", run_id, state_path, base_etag, request_id, workspace_id=workspace_id,
+    )
 
 
 def enqueue_analysis_finalize(
@@ -206,6 +218,8 @@ def enqueue_analysis_finalize(
     base_etag=None,
     request_id=None,
     existing_policy="keep",
+    *,
+    workspace_id=None,
 ):
     return _enqueue(
         "finalize",
@@ -214,6 +228,7 @@ def enqueue_analysis_finalize(
         base_etag,
         request_id,
         existing_policy,
+        workspace_id,
     )
 
 
@@ -236,12 +251,14 @@ def _move_entry(root, path, item, folder, reason):
     )
 
 
-def drain_analysis_queue(api):
+def drain_analysis_queue(api, *, workspace_id=None):
     """Drain queued operations.
 
     Returns ``(completed_count, errors, outcomes)``. Outcomes are successful
     server response dictionaries keyed by Run ID, allowing a live Analyzer to
-    advance its ETag without rereading the state.
+    advance its ETag without rereading the state. The local _queue_request_id
+    identifies exactly which change was acknowledged. The Interface drains all
+    workspaces, while an Analyzer window only manages its own uploads.
     """
     root = queue_root()
     completed = 0
@@ -250,6 +267,11 @@ def drain_analysis_queue(api):
     try:
         with _queue_lock(root):
             entries = _entries(root)
+            if workspace_id is not None:
+                entries = [
+                    entry for entry in entries
+                    if isinstance(entry[3], dict) and entry[3].get("workspace_id") == workspace_id
+                ]
             for entry_index, (_created, _name, path, item) in enumerate(entries):
                 if not isinstance(item, dict):
                     _move_entry(root, path, {}, "quarantine", "Invalid queue metadata.")
@@ -285,7 +307,15 @@ def drain_analysis_queue(api):
                         )
                     else:
                         raise ValueError(f"Unknown Analyzer queue kind: {item.get('kind')!r}")
-                    outcomes[item["run_id"]] = response or {}
+                    if item.get("workspace_id") and (
+                        not isinstance(response, dict) or not response.get("etag")
+                    ):
+                        # A lost acknowledgement must replay the same request, even
+                        # when the server may already have committed the write.
+                        raise RuntimeError("Cloud save did not return a revision. Upload remains queued.")
+                    outcomes[item["run_id"]] = {
+                        **(response or {}), "_queue_request_id": item["request_id"]
+                    }
                     _remove_entry(root, path, item)
                     completed += 1
                     next_etag = (response or {}).get("etag")
@@ -297,6 +327,7 @@ def drain_analysis_queue(api):
                             if (
                                 isinstance(later_item, dict)
                                 and later_item.get("run_id") == item.get("run_id")
+                                and later_item.get("workspace_id") == item.get("workspace_id")
                                 and later_path.is_file()
                             ):
                                 later_item["base_etag"] = next_etag
@@ -306,6 +337,7 @@ def drain_analysis_queue(api):
                     errors.append(AnalysisSyncError(
                         f"Quarantined invalid Analyzer queue item: {exc}",
                         category="rejected",
+                        request_id=item.get("request_id"),
                     ))
                 except Exception as exc:
                     status_code = getattr(exc, "status_code", None)
@@ -315,6 +347,7 @@ def drain_analysis_queue(api):
                             "Analyzer edits conflicted with a newer cloud revision; "
                             "the local payload was preserved in the conflicts folder.",
                             category="conflict",
+                            request_id=item.get("request_id"),
                             status_code=status_code,
                         ))
                         continue
@@ -322,7 +355,7 @@ def drain_analysis_queue(api):
                         _move_entry(root, path, item, "quarantine", exc)
                         errors.append(AnalysisSyncError(
                             f"Analyzer upload was rejected and quarantined: {exc}",
-                            category="rejected",
+                            category="rejected", request_id=item.get("request_id"),
                             status_code=status_code,
                         ))
                         continue
